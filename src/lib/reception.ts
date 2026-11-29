@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { getAppointmentsByDateRange, recordCalendarVisit, type CalendarEventData, type VisitStatus } from '@/lib/calendar';
+import { getAppointmentsByDateRange, isClinicAppointment, recordCalendarVisit, type CalendarEventData, type VisitStatus } from '@/lib/calendar';
 import { clinicDate, clinicDayRange, formatAppointment } from '@/lib/clinic-time';
 import { sendWhatsAppInteractiveButtons, sendWhatsAppInteractiveList, sendWhatsAppText, shorten } from '@/lib/whatsapp';
 
@@ -15,7 +15,7 @@ function appointmentToken(event: CalendarEventData) {
 
 async function todaysVisits() {
   const appointments = await getAppointmentsByDateRange(...clinicDayRange(clinicDate()));
-  return appointments.filter(event => Boolean(event.patientPhone) || /^(?:\[URGENTE\]\s*)?Cita:/i.test(event.summary));
+  return appointments.filter(isClinicAppointment);
 }
 
 async function showVisits(phone: string, visits: CalendarEventData[], page: number) {

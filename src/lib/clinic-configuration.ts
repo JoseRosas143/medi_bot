@@ -3,6 +3,10 @@ import { supabaseAdmin as db } from '@/lib/supabase';
 export const weekdays = ['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'];
 export type WeeklyHours = { weekday: number; opens_at: string | null; closes_at: string | null }[];
 
+export function validClinicName(value: string) {
+  return Boolean(value.trim() && value.trim().length <= 60 && !/[\r\n]/.test(value));
+}
+
 export async function clinicIdentity() {
   const { data } = await db.from('bot_settings').select('clinic_name,bot_name').eq('id', 1).maybeSingle().throwOnError();
   return {

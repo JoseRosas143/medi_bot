@@ -1,8 +1,10 @@
 import { supabaseAdmin as db } from '@/lib/supabase';
 import { clinicDate, clinicName, formatAppointment, nextDate } from '@/lib/clinic-time';
+import { getClinicModules } from '@/lib/clinic-module-access';
 import { handleAppointmentAction, handleCancellationContactReply } from '@/lib/appointment-actions';
 import { handleAdminAppointments } from '@/lib/appointment-admin';
-import { handleBooking, startBooking } from '@/lib/booking';
+import { handleBooking, startBooking, startWebBooking } from '@/lib/booking';
+import { readWebBookingToken } from '@/lib/web-booking-token';
 import { handlePatientAppointments, showPatientAppointments } from '@/lib/patient-appointments';
 import { completeClinicTask, handleTaskButtons, showClinicTask, showPendingTasks } from '@/lib/clinic-tasks';
 import { handleTaskDraft } from '@/lib/task-draft';
@@ -17,7 +19,7 @@ import { botName, catalogDetail, normalized, sendCatalogDetail, showAdminFaqMenu
 import { getSchedulableTreatment } from '@/lib/treatment-duration';
 import { handlePatientNameCorrection } from '@/lib/patient-name';
 import { handleReminderPreference } from '@/lib/reminder-preference';
-import { closeHumanChat, openHumanChat, trackHumanChatReply, recordChatMessage as history, type HumanPatient } from '@/lib/human-chat';
+import { closeHumanChat, closeHumanChatIfIdle, openHumanChat, trackHumanChatReply, recordChatMessage as history, type HumanPatient } from '@/lib/human-chat';
 import { hasWhatsAppWindow, isWhatsAppPhone, phoneDigits, sendWhatsAppTemplate, sendWhatsAppText, WhatsAppError } from '@/lib/whatsapp';
 
 export type IncomingMessage = {
@@ -68,6 +70,10 @@ async function notifyDoctor(patient: HumanPatient, content: string) {
   return true;
 }
 
+async function webReceptionAvailable() {
+  return Boolean(process.env.SUPABASE_PUBLISHABLE_KEY) && (await getClinicModules()).receptionPanel;
+}
+
 export async function handlePatientMessage(message: IncomingMessage) {
   const { from, optionId, content } = message;
   const text = normalized(content);
@@ -84,7 +90,6 @@ export async function handlePatientMessage(message: IncomingMessage) {
     await sendWhatsAppText(from, body);
     await history(from, 'assistant', body);
   };
-
   if (emergencyWords.test(text)) {
     await reply('Si tienes dificultad para respirar, dolor de pecho, pérdida del conocimiento o un sangrado que no se detiene, llama a emergencias o acude a urgencias de inmediato.');
     return;
@@ -93,9 +98,23 @@ export async function handlePatientMessage(message: IncomingMessage) {
   if (await handleReminderPreference(from, content, optionId, inboundAt)) return;
   if (await handleWaitlistOffer(from, optionId)) return;
 
+  const webBooking = !optionId && content.trim().match(/^reservar web\s+(\S+)$/i);
+  if (webBooking) {
+    if (patient.chat_mode === 'WAITING_HUMAN') {
+      await reply('Recepción está atendiendo esta conversación. Pídeles que registren tu cita o vuelve a intentarlo cuando termine el chat.');
+      return;
+    }
+    const request = readWebBookingToken(webBooking[1]);
+    if (request) await startWebBooking(from, patient.full_name, request);
+    else await reply('El enlace de reserva venció. Escribe «Agendar cita» para consultar horarios por WhatsApp.');
+    return;
+  }
+
   if (patient.chat_mode === 'WAITING_HUMAN') {
     if (!optionId && closeRequests.has(text)) {
-      if (await closeHumanChat(patient)) await showPatientMenu(from);
+      const closed = await closeHumanChatIfIdle(patient);
+      if (closed === 'cerrada') await showPatientMenu(from);
+      if (closed === 'ocupada') await reply('El equipo está respondiendo. Espera unos segundos y vuelve a escribir «cerrar».');
       return;
     }
     if (optionId) {
@@ -103,21 +122,30 @@ export async function handlePatientMessage(message: IncomingMessage) {
       return;
     }
     await history(from, 'user', content);
-    if (!(await notifyDoctor(patient, content))) {
-      await reply('El equipo aún no está disponible por WhatsApp. Escribe «cerrar» para volver al menú.');
+    const notified = await notifyDoctor(patient, content).catch(() => false);
+    if (!notified && !await webReceptionAvailable()) {
+      const closed = await closeHumanChatIfIdle(patient);
+      if (closed === 'cerrada') {
+        await reply('El equipo aún no está disponible por WhatsApp. Puedes seguir con el asistente o contactar a la clínica por teléfono.');
+        await showPatientMenu(from);
+      } else if (closed === 'ocupada') {
+        await reply('El equipo está respondiendo. Espera unos segundos y vuelve a escribir.');
+      }
     }
     return;
   }
 
   if (optionId === 'doctor' || optionId === 'urgencia' || humanRequest.test(text) || text === 'atencion prioritaria') {
+    const webReception = await webReceptionAvailable();
     const sessionId = await openHumanChat(from);
     if (!sessionId) return;
     const session = { ...patient, human_session_id: sessionId };
-    const notified = await notifyDoctor(session, 'Solicitó hablar con el equipo.').catch(async error => {
-      await closeHumanChat(session);
-      throw error;
-    });
-    if (!notified) {
+    if (webReception) {
+      await history(from, 'user', optionId ? 'Solicitó hablar con el equipo.' : content)
+        .catch(() => console.error('Could not record the clinic handoff in chat history'));
+    }
+    const notified = await notifyDoctor(session, 'Solicitó hablar con el equipo.').catch(() => false);
+    if (!notified && !webReception) {
       await closeHumanChat(session);
       await reply('El equipo aún no está disponible por WhatsApp. Si necesitas atención inmediata, contacta a la clínica por teléfono.');
       return;
@@ -182,7 +210,9 @@ export async function handlePatientMessage(message: IncomingMessage) {
 }
 
 async function finishHumanChat(admin: string, patient: HumanPatient & { last_inbound_at: string | null }) {
-  if (!await closeHumanChat(patient)) return sendWhatsAppText(admin, 'Esa conversación ya está cerrada.');
+  const closed = await closeHumanChatIfIdle(patient);
+  if (closed === 'ocupada') return sendWhatsAppText(admin, 'Recepción está respondiendo. Espera unos segundos para cerrar la conversación.');
+  if (closed !== 'cerrada') return sendWhatsAppText(admin, 'Esa conversación ya está cerrada.');
   await sendWhatsAppText(admin, 'Conversación cerrada.');
   if (hasWhatsAppWindow(patient.last_inbound_at)) await sendWhatsAppText(patient.phone, `El equipo cerró la conversación. Soy ${await botName()} y vuelvo a atenderte.`)
     .catch(error => { if (!(error instanceof WhatsAppError) || error.code !== 131047) throw error; });
