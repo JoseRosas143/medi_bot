@@ -4,16 +4,20 @@ import { useActionState, useEffect, useRef, useState } from 'react';
 import { activateOperator } from './actions';
 
 export default function ActivateOperatorPage() {
-  const invitation = useRef<{ accessToken: string; refreshToken: string } | null>(null);
+  const invitation = useRef<{ token_hash: string } | { access_token: string; refresh_token: string } | null>(null);
   const [ready, setReady] = useState(false);
   const [message, save, pending] = useActionState(activateOperator, '');
 
   useEffect(() => {
     const fragment = new URLSearchParams(window.location.hash.slice(1));
+    const tokenHash = fragment.get('token_hash');
     const accessToken = fragment.get('access_token');
     const refreshToken = fragment.get('refresh_token');
-    if (accessToken && refreshToken && ['invite', 'recovery'].includes(fragment.get('type') || '')) {
-      invitation.current = { accessToken, refreshToken };
+    const type = fragment.get('type');
+    if (tokenHash && type === 'invite') {
+      invitation.current = { token_hash: tokenHash };
+    } else if (accessToken && refreshToken && (type === 'invite' || type === 'recovery')) {
+      invitation.current = { access_token: accessToken, refresh_token: refreshToken };
     }
     if (window.location.hash) window.history.replaceState(null, '', window.location.pathname);
     setReady(true);
@@ -27,8 +31,7 @@ export default function ActivateOperatorPage() {
         <form className="panel-login-form" action={form => {
           const session = invitation.current;
           if (!session) return;
-          form.set('access_token', session.accessToken);
-          form.set('refresh_token', session.refreshToken);
+          for (const [key, value] of Object.entries(session)) form.set(key, value);
           save(form);
         }}>
           {message && <p role="alert" className="panel-notice panel-notice-error">{message}</p>}
