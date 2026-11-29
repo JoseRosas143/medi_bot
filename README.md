@@ -18,6 +18,59 @@ Recepción recibe las solicitudes de lista de espera y puede ofrecer un horario 
 
 Los eventos creados por Benson guardan el teléfono de WhatsApp como propiedad privada `patientPhone`. Para enviar avisos sobre eventos creados manualmente, asocia esa misma propiedad al evento con el número validado. El bot omite eventos de día completo, cancelados o sin teléfono para los avisos.
 
+## Administración de instalaciones
+
+`/admin` es la consola privada del operador de Benson. Guarda el modo en el Supabase de cada clínica. Usa el mismo repositorio en todos los despliegues, con un proyecto Supabase, número de WhatsApp, Google Calendar y trabajo de cron-job.org por instalación.
+
+| Modo | WhatsApp | Página pública `/clinica` | Recepción `/panel` |
+| --- | --- | --- | --- |
+| Solo Bot | Activo | — | — |
+| Bot + Página | Activo | Activa | — |
+| Completo | Activo | Activa | Activa |
+
+1. Aplica la [migración de modos de instalación](supabase/migrations/20261129032023_clinic_installation_modes.sql) en el Supabase de cada clínica. La configuración inicial es **Solo Bot**. Cambia el modo desde `/admin` para habilitar sus rutas web.
+2. En la instalación que alojará tu consola, configura `SUPABASE_PUBLISHABLE_KEY` y usa una cuenta de Supabase Auth con correo verificado. Desde un entorno de administración, asigna el acceso con `supabase.auth.admin.updateUserById(id, { app_metadata: { benson_operator: true } })`. El permiso de recepción es independiente. Para retirar el acceso de operador, cambia `benson_operator` a `false`.
+3. Entra a `/admin`, elige una clínica y guarda el modo. Un cambio conserva el número, los datos y las citas. Los cambios de modo quedan en el historial de la base de la clínica.
+
+La consola siempre incluye la clínica de su propia instalación. Para manejar otras desde la misma pantalla, configura en cada instalación remota un `BENSON_INSTALLATION_MANAGEMENT_TOKEN` exclusivo de 64 caracteres hexadecimales. Puedes generar cada valor con `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`. En la instalación que aloja la consola, añade la URL HTTPS de cada clínica y su token correspondiente a `BENSON_MANAGED_INSTALLATIONS`, como se muestra en [.env.example](.env.example). Guarda ambos valores como secretos del servidor. La gestión remota solo lee o cambia el modo de la clínica y usa su token propio.
+
+Antes de activar una clínica, verifica los tres modos en un entorno de prueba. Confirma que una cuenta de recepción no pueda cambiar el modo, que la página y el panel respondan según el modo guardado y que los cambios de una clínica se reflejen exclusivamente en esa instalación. El flujo de reserva desde la página requiere las variables de WhatsApp de la sección correspondiente.
+
+## Panel web de Benson
+
+El panel web reúne la operación diaria de recepción en `/panel` cuando la clínica tiene activo el modo **Completo**.
+
+- **Agenda.** Consulta el mismo Google Calendar del bot. Permite buscar por WhatsApp, reservar, reagendar, corregir el contacto, registrar asistencia y cancelar con aviso opcional. «Aceptado por WhatsApp» y «Entregado» son estados distintos.
+- **Lista de espera.** Consulta solicitudes e historial de ofertas, ofrece un hueco y retira solicitudes con confirmación.
+- **Pendientes.** Crea y completa tareas, prográmales avisos o retíralas con confirmación.
+- **Pacientes.** Busca contactos, corrige el nombre, consulta citas y visitas, y registra cargos y abonos en la misma cuenta que consulta el bot.
+- **Bandeja de WhatsApp.** Revisa conversaciones, toma la atención, responde dentro de la ventana de WhatsApp y devuelve la conversación al asistente.
+- **Configuración.** Edita la identidad operativa, el horario semanal, los bloqueos, los tratamientos y las preguntas frecuentes del bot.
+
+Para recorrer el resumen con datos ficticios, inicia el proyecto con `npm.cmd run dev` y abre `http://localhost:3000/panel/demo`. Las operaciones del equipo requieren una cuenta de personal.
+
+### Acceso del personal
+
+El personal inicia sesión en `/panel` con una cuenta individual de Supabase Auth. Cada instalación usa el mismo proyecto Supabase que su bot y corresponde a una clínica.
+
+1. Configura `SUPABASE_PUBLISHABLE_KEY` con la clave publicable del mismo proyecto que `NEXT_PUBLIC_SUPABASE_URL`.
+2. Habilita el proveedor de correo y crea una cuenta con correo verificado para cada integrante desde la administración de Supabase Auth. Si el proyecto se dedica exclusivamente a Benson, deja desactivada la opción **Allow new users to sign up**. [Configuración de Supabase Auth](https://supabase.com/docs/guides/auth/general-configuration)
+3. Con el SDK de Supabase en un entorno de administración, asigna el permiso con `supabase.auth.admin.updateUserById(id, { app_metadata: { benson_panel: 'staff' } })`. Para retirarlo, actualiza `benson_panel` a `null`. El panel verifica ese permiso al cargar cada página con datos de la clínica.
+
+La sesión vence con el token de Supabase y se vuelve a iniciar con correo y contraseña.
+
+Con el panel habilitado, una solicitud de atención queda en la bandeja aunque falle el aviso al administrador por WhatsApp. La bandeja muestra los mensajes registrados por Benson y el equipo. Meta puede aceptar una respuesta antes de entregarla al teléfono.
+
+Para verificar la integración en un entorno de prueba, consulta en el panel una cita creada con Benson. Confirma la asistencia desde el WhatsApp de prueba y recarga la agenda. Revisa también que una solicitud de adelanto y un pendiente de recepción aparezcan en sus respectivas pantallas. Cierra sesión y comprueba que `/panel` vuelva a pedir acceso.
+
+### Página pública de la clínica
+
+`/clinica` presenta la marca, los servicios activos, el horario de atención, la dirección y el contacto configurados cuando la clínica está en **Bot + Página** o **Completo**. Puedes recorrer `/clinica/demo` con servicios y disponibilidad ficticios.
+
+- Usa las variables `CLINIC_PUBLIC_*` de [.env.example](.env.example) para personalizar nombre comercial, texto, imagen, logotipo, color, dirección, mapa y aviso de privacidad. El nombre de la clínica y los tratamientos pueden leerse de la misma configuración del bot. La imagen incluida es ilustrativa.
+- Para activar la reserva en línea, configura `CLINIC_PUBLIC_WHATSAPP` con el número conectado a Benson y `CLINIC_WEB_BOOKING_SECRET` con un secreto exclusivo de al menos 32 bytes. La reserva muestra disponibilidad de Google Calendar y continúa por WhatsApp con un enlace válido durante 15 minutos. El paciente da su nombre y confirma los datos en el chat. El mismo flujo de Benson vuelve a comprobar la disponibilidad antes de guardar la cita y solicita el consentimiento para recordatorios.
+- En un entorno de prueba, elige un horario en `/clinica`, envía el mensaje preparado desde un WhatsApp de paciente y confirma. Verifica que aparezca una sola cita en Google Calendar y en `/panel`. Comprueba también un horario que se ocupe antes de confirmar.
+
 ## Plantillas de utilidad de Meta
 
 El token usado para administrarlas necesita `whatsapp_business_management` en la WABA correcta. El script consulta primero las plantillas existentes y evita volver a crearlas.

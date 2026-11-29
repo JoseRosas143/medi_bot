@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { supabaseAdmin as db } from '@/lib/supabase';
 import { findUpcomingAppointmentsByWhatsApp, getPatientVisitHistory } from '@/lib/calendar';
-import { clinicIdentity, parseBusinessHours, weekdays, weeklyHours } from '@/lib/clinic-configuration';
+import { clinicIdentity, parseBusinessHours, validClinicName, weekdays, weeklyHours } from '@/lib/clinic-configuration';
 import { formatAppointment, parseClinicDateInput } from '@/lib/clinic-time';
 import { formatPrice, normalized, showList } from '@/lib/menus';
 import { withCalendarLock } from '@/lib/calendar-lock';
 import { correctedName, savePatientName } from '@/lib/patient-name';
+import { findDirectoryPatient as findPatient, patientDirectory, patientDirectoryColumns as columns, searchPatientDirectory, type DirectoryPatient as Patient } from '@/lib/patient-directory';
 import { closeHumanChat, openHumanChat, recordChatMessage, trackHumanChatReply, type HumanPatient } from '@/lib/human-chat';
 import { faqInput, findAdminFaq, isFaqAction, saveFaq, showAdminFaq, showFaqs, type FaqAction } from '@/lib/faq-admin';
 import { showWaitlistSlots } from '@/lib/waitlist-admin';
@@ -13,21 +14,17 @@ import { offerWaitlistSlot } from '@/lib/waitlist';
 import { describeBlock, parseScheduleBlock, removeScheduleBlock, reviewScheduleBlock, scheduleBlocks, showScheduleBlocks, type BlockAction } from '@/lib/schedule-blocks';
 import { comparableWhatsApp, hasWhatsAppWindow, parseClinicWhatsApp, sendWhatsAppInteractiveButtons, sendWhatsAppText, shorten, WhatsAppError } from '@/lib/whatsapp';
 
-type Patient = { phone: string; full_name: string | null; last_inbound_at: string | null };
 type Action = 'clinic_name' | 'bot_name' | 'hours' | 'message' | 'charge' | 'payment' | 'patient_name'
   | BlockAction | FaqAction | 'waitlist_day' | 'waitlist_offer';
 type Draft = { id: string; action: Action; target: string; value: string | null; prompt_id: string | null; expires_at: string };
 const drafts = () => db.from('clinic_admin_inputs');
 const expiry = () => new Date(Date.now() + 15 * 60_000).toISOString();
 const panels = { id: 'admin_panel', title: 'Volver al panel' };
-const columns = 'phone,full_name,last_inbound_at';
 const unavailable = (phone: string) => sendWhatsAppText(phone, 'La opción cambió o venció. Abre el panel para iniciar de nuevo.');
 const patientLabel = (patient: Patient) => `${shorten(patient.full_name || 'Paciente', 65)} · •••• ${patient.phone.slice(-4)}`;
 const directoryPageSize = 6;
 const directoryHome = { id: 'admin_crm', title: 'Directorio de pacientes' };
 const closedWindow = 'La ventana de WhatsApp está cerrada. Pide al paciente que escriba a Benson y vuelve a intentar.';
-const patientDirectory = () => db.from('patients').select(columns)
-  .order('last_inbound_at', { ascending: false, nullsFirst: false }).order('updated_at', { ascending: false }).order('phone');
 const patientRows = (patients: Patient[], action = 'view') => patients.map(patient => ({
   id: `crm_${action}_${patient.phone}`, title: patient.full_name?.trim() || 'Paciente sin nombre',
   description: `WhatsApp •••• ${patient.phone.slice(-4)}`,
@@ -65,11 +62,6 @@ export function showPatientBalance(phone: string, page = 0) {
   return showAccount(phone, phone, page);
 }
 
-async function findPatient(phone: string): Promise<Patient | null> {
-  const { data } = await db.from('patients').select(columns).eq('phone', phone).maybeSingle().throwOnError();
-  return data;
-}
-
 async function showPatientDirectory(admin: string, page = 0, message = false) {
   const offset = page * directoryPageSize;
   const { data } = await patientDirectory().range(offset, offset + directoryPageSize).throwOnError();
@@ -89,40 +81,11 @@ async function showPatientDirectory(admin: string, page = 0, message = false) {
   ], 'Para abrir una ficha por búsqueda, escribe «Buscar paciente» y un nombre, un WhatsApp o sus últimos cuatro dígitos.');
 }
 
-async function searchPatientNames(tokens: string[]) {
-  const longest = tokens.reduce((a, b) => a.length >= b.length ? a : b);
-  // The candidate query preserves accents in storage. Filter its broader matches against the folded name.
-  const pattern = `%${longest.replace(/[aeioun]/g, '_')}%`;
-  const patients: Patient[] = [];
-  const batch = 80;
-  for (let offset = 0; offset < 800; offset += batch) {
-    const { data } = await patientDirectory().ilike('full_name', pattern).range(offset, offset + batch - 1).throwOnError();
-    const matches = ((data ?? []) as Patient[]).filter(patient =>
-      tokens.every(token => normalized(patient.full_name || '').includes(token)));
-    patients.push(...matches.slice(0, 9 - patients.length));
-    if (patients.length >= 9 || (data?.length ?? 0) < batch) return { patients, broad: false };
-  }
-  return { patients, broad: true };
-}
-
 async function searchPatients(admin: string, term: string) {
-  const digits = parseClinicWhatsApp(term);
-  const suffix = /^\d{4,9}$/.test(term.trim()) ? term.trim() : null;
-  const tokens = normalized(term.slice(0, 100)).match(/[\p{L}\p{N}]+/gu) ?? [];
-  if (!digits && !suffix && !tokens.some(token => token.length >= 2)) {
+  const { patients, broad, valid } = await searchPatientDirectory(term);
+  if (!valid) {
     return sendWhatsAppText(admin, 'Escribe «Buscar paciente» seguido de un nombre, WhatsApp o sus últimos cuatro dígitos. Por ejemplo, «Buscar paciente Ana» o «Buscar paciente 5034».');
   }
-  let patients: Patient[];
-  let broad = false;
-  if (digits || suffix) {
-    const query = patientDirectory().limit(9);
-    if (digits) {
-      const phone = comparableWhatsApp(digits);
-      query.in('phone', /^52\d{10}$/.test(phone) ? [phone, `521${phone.slice(2)}`] : [phone]);
-    } else query.like('phone', `%${suffix}`);
-    const { data } = await query.throwOnError();
-    patients = (data ?? []) as Patient[];
-  } else ({ patients, broad } = await searchPatientNames(tokens));
   if (!patients.length) return sendWhatsAppText(admin, broad
     ? 'Hay muchos perfiles para revisar. Añade un apellido o busca por WhatsApp.'
     : 'No encontré coincidencias. Prueba con un nombre más corto, los últimos cuatro dígitos o abre «Pacientes · CRM».');
@@ -246,7 +209,7 @@ async function reviewInput(admin: string, draft: Draft, content: string) {
     : draft.action === 'charge' || draft.action === 'payment' ? Boolean(amount)
     : isFaqAction(draft.action) ? Boolean(faqInput(draft.action, value))
     : draft.action === 'message' ? Boolean(value && value.length <= 650)
-    : Boolean(value && value.length <= 60 && !/[\r\n]/.test(value));
+    : validClinicName(value);
   if (!valid) {
     await sendWhatsAppText(admin, 'El dato no es válido. Responde otra vez al mensaje original con el formato indicado.');
     return true;

@@ -8,9 +8,11 @@ export function correctedName(input: string) {
     /^[\p{L}\p{M}]+(?:['’ -][\p{L}\p{M}]+)*$/u.test(name) ? name : null;
 }
 
-export async function savePatientName(phone: string, name: string) {
-  const { data } = await db.from('patients').update({ full_name: name, onboarding_completed: true })
-    .eq('phone', phone).select('phone').maybeSingle().throwOnError();
+export async function savePatientName(phone: string, name: string, expectedName?: string | null) {
+  let update = db.from('patients').update({ full_name: name, onboarding_completed: true }).eq('phone', phone);
+  if (expectedName === null) update = update.is('full_name', null);
+  else if (expectedName !== undefined) update = update.eq('full_name', expectedName);
+  const { data } = await update.select('phone').maybeSingle().throwOnError();
   return Boolean(data);
 }
 

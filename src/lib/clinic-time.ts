@@ -1,7 +1,8 @@
-import { clinicIdentity } from '@/lib/clinic-configuration';
-
 export const CLINIC_TIMEZONE = process.env.CLINIC_TIMEZONE || 'America/Mexico_City';
-export const clinicName = async () => (await clinicIdentity()).clinic;
+export async function clinicName() {
+  const { clinicIdentity } = await import('@/lib/clinic-configuration');
+  return (await clinicIdentity()).clinic;
+}
 
 export function clinicDate(value: Date = new Date()): string {
   const parts = new Intl.DateTimeFormat('en', {
