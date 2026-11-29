@@ -59,6 +59,8 @@ El personal inicia sesión en `/panel` con una cuenta individual de Supabase Aut
 
 La sesión vence con el token de Supabase y se vuelve a iniciar con correo y contraseña.
 
+Para dar acceso por invitación, registra en Supabase Auth la URL HTTPS exacta de `/panel/activar` de la instalación. Invita a la persona con esa URL de retorno y asígnale el permiso de personal. Al aceptar el correo, la persona elige su contraseña en esa página y después entra al editor del sitio.
+
 Con el panel habilitado, una solicitud de atención queda en la bandeja aunque falle el aviso al administrador por WhatsApp. La bandeja muestra los mensajes registrados por Benson y el equipo. Meta puede aceptar una respuesta antes de entregarla al teléfono.
 
 Para verificar la integración en un entorno de prueba, consulta en el panel una cita creada con Benson. Confirma la asistencia desde el WhatsApp de prueba y recarga la agenda. Revisa también que una solicitud de adelanto y un pendiente de recepción aparezcan en sus respectivas pantallas. Cierra sesión y comprueba que `/panel` vuelva a pedir acceso.

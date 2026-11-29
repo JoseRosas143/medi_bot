@@ -31,6 +31,12 @@ globalThis.moduleAccessMock = {
       state.calls.push('sign in');
       return { data: { user, session: { access_token: 'test-token', expires_in: 3600 } } };
     },
+    async setSession(tokens) {
+      state.calls.push('verify invitation');
+      return { data: { user: tokens.access_token === 'staff-token' ? user : { ...user, app_metadata: {} }, session: {} } };
+    },
+    async updateUser() { state.calls.push('set password'); return { error: null }; },
+    async signOut() { state.calls.push('close invitation'); },
   },
   async availability() {
     state.calls.push('calendar');
@@ -65,6 +71,7 @@ process.env.CLINIC_WEB_BOOKING_SECRET = 'test-web-booking-secret-for-signed-link
 const { getPanelAccess } = await import('../src/lib/panel-access.ts');
 const { clinicDate, clinicInstant, nextDate } = await import('../src/lib/clinic-time.ts');
 const { signInToPanel } = await import('../src/app/panel/auth/actions.ts');
+const { activatePanelStaff } = await import('../src/app/panel/activar/actions.ts');
 const { runOperation } = await import('../src/app/panel/operations/operation-action.ts');
 const { prepareClinicBooking, prepareDemoClinicBooking } = await import('../src/app/clinica/booking-actions.ts');
 
@@ -128,4 +135,18 @@ test('Bot + Página admits staff into the site editor without granting reception
   assert.equal((await getPanelAccess('publicPage')).status, 'authenticated');
   assert.deepEqual(await getPanelAccess(), { status: 'unavailable' });
   assert.deepEqual(state.calls, ['sign in', 'load user']);
+});
+
+test('staff activation sets a password only for an authorized invitation while the website is enabled', async () => {
+  const form = (token) => fields({ access_token: token, refresh_token: 'test-refresh', password: 'long-test-password', confirmation: 'long-test-password' });
+  state.calls.length = 0;
+  state.mode = 'bot';
+  assert.match(await activatePanelStaff('', form('staff-token')), /no está habilitado/);
+  assert.deepEqual(state.calls, []);
+  state.mode = 'bot_page';
+  assert.match(await activatePanelStaff('', form('other-token')), /permiso para el editor/);
+  assert.deepEqual(state.calls, ['verify invitation']);
+  state.calls.length = 0;
+  await assert.rejects(activatePanelStaff('', form('staff-token')), /\/panel\?vista=sitio-web/);
+  assert.deepEqual(state.calls, ['verify invitation', 'set password', 'close invitation']);
 });
