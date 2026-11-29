@@ -2,7 +2,7 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "test": "node --experimental-transform-types --test tests/bot.test.mjs",
+    "test": "node --experimental-transform-types --test \"tests/*.test.mjs\"",
     "typecheck": "tsc --noEmit --incremental false"
   },
   "dependencies": {

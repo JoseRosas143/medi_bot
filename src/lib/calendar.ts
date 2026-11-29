@@ -230,8 +230,14 @@ export async function findUpcomingAppointmentsByWhatsApp(phone: string) {
   return appointments.flat().sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
 }
 
+const appointmentPrefix = /^(?:\[URGENTE\]\s*)?Cita:\s*/i;
+
+export function isClinicAppointment(event: Pick<CalendarEventData, 'patientPhone' | 'summary'>) {
+  return Boolean(event.patientPhone) || appointmentPrefix.test(event.summary);
+}
+
 export function appointmentPatientName(summary: string) {
-  return summary.replace(/^(\[URGENTE\]\s*)?Cita:\s*/i, '').trim() || 'Paciente';
+  return summary.replace(appointmentPrefix, '').trim() || 'Paciente';
 }
 
 async function updatePatientAppointment(

@@ -9,10 +9,11 @@ const calendarUrl = 'data:text/javascript,' + encodeURIComponent(`
   export const { getUpcomingSlots, upcomingSlotDays, getAvailableSlots, createCalendarAppointment, findCalendarBooking,
     cancelCalendarEvent, getPatientAppointments, findUpcomingAppointmentsByWhatsApp, getAppointmentsByDateRange, appointmentPatientName,
     getCalendarAppointment, moveCalendarAppointment, confirmCalendarAttendance, appointmentMatchesSlot,
-    saveCalendarAppointmentContact, recordCalendarVisit, getPatientVisitHistory } = globalThis.testCalendar;
+    saveCalendarAppointmentContact, recordCalendarVisit, getPatientVisitHistory, isClinicAppointment } = globalThis.testCalendar;
 `);
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === 'server-only') return { shortCircuit: true, url: 'data:text/javascript,export {}' };
     if (specifier === '@/lib/supabase') return { shortCircuit: true, url: databaseUrl };
     if (specifier === '@/lib/calendar') return { shortCircuit: true, url: calendarUrl };
     if (specifier === 'googleapis') return { shortCircuit: true, url: googleUrl };
@@ -31,7 +32,7 @@ process.env.ADMIN_PHONE_NUMBER = '525500000001';
 process.env.CLINIC_TIMEZONE = 'America/Mexico_City';
 
 const metaRequests = [];
-const receipts = new Set();
+const receipts = new Map();
 const notices = new Set();
 const reminderReplies = new Map();
 const saved = [];
@@ -46,6 +47,7 @@ const lastInbounds = new Map();
 const humanSessions = new Map();
 const escalationMappings = new Map();
 let adminLastInbound = null;
+let clinicMode = 'bot';
 const clinicTasks = new Map();
 let taskReminderTemplate = null;
 const config = {};
@@ -131,6 +133,7 @@ globalThis.testCalendar = {
     return calendarSlots.find(slot => slot.start === params.startTime);
   },
   getPatientAppointments: liveCalendar.getPatientAppointments,
+  findCalendarBooking: liveCalendar.findCalendarBooking,
   getPatientVisitHistory: liveCalendar.getPatientVisitHistory,
   findUpcomingAppointmentsByWhatsApp: liveCalendar.findUpcomingAppointmentsByWhatsApp,
   getAppointmentsByDateRange: async (...args) => events.size ? liveCalendar.getAppointmentsByDateRange(...args) : upcomingAppointments,
@@ -141,7 +144,8 @@ globalThis.testCalendar = {
   appointmentMatchesSlot: liveCalendar.appointmentMatchesSlot,
   moveCalendarAppointment: liveCalendar.moveCalendarAppointment,
   confirmCalendarAttendance: liveCalendar.confirmCalendarAttendance,
-  appointmentPatientName: summary => summary.replace(/^Cita: /, ''),
+  appointmentPatientName: liveCalendar.appointmentPatientName,
+  isClinicAppointment: liveCalendar.isClinicAppointment,
 };
 const treatments = Array.from({ length: 12 }, (_, i) => ({
   id: i + 1, price: 100.5 + i, name: `Tratamiento de muestra número ${i + 1}`,
@@ -190,6 +194,9 @@ function query(table) {
     range: (from, to) => { range = [from, to]; return chain; },
     throwOnError: () => chain,
     then: resolve => {
+      if (table === 'clinic_installation') {
+        return resolve({ data: clinicMode ? { mode: clinicMode, revision: 0, changed_at: null } : null });
+      }
       if (table === 'bot_settings' && operation === 'select') {
         return resolve({ data: { task_reminder_template: taskReminderTemplate, admin_last_inbound_at: adminLastInbound, ...config }, error: null });
       }
@@ -357,9 +364,18 @@ function query(table) {
         if (operation === 'update') Object.assign(row, values);
         return resolve({ data: row, error: null });
       }
-      if (table === 'whatsapp_receipts' && operation === 'insert') {
-        if (receipts.has(values.message_id)) return resolve({ error: { code: '23505' } });
-        receipts.add(values.message_id);
+      if (table === 'whatsapp_receipts') {
+        if (operation === 'insert') {
+          if (receipts.has(values.message_id)) return resolve({ error: { code: '23505' } });
+          receipts.set(values.message_id, { status: 'processing', created_at: new Date().toISOString(), ...values });
+          return resolve({ data: null, error: null });
+        }
+        const row = receipts.get(filters.message_id);
+        if (!row || !Object.entries(filters).every(([key, value]) => row[key] === value) ||
+            !constraints.every(check => check(row))) return resolve({ data: null, error: null });
+        if (operation === 'update') Object.assign(row, values);
+        if (operation === 'delete') receipts.delete(filters.message_id);
+        return resolve({ data: row, error: null });
       }
       if (table === 'appointment_notices' && operation === 'insert') {
         const key = JSON.stringify(values);
@@ -479,6 +495,10 @@ const { offerReleasedAppointment, runWaitlist } = await import('../src/lib/waitl
 const { proposeAppointmentAction } = await import('../src/lib/appointment-actions.ts');
 const { addClinicTask, scheduleClinicTask } = await import('../src/lib/clinic-tasks.ts');
 const { transcribeWhatsAppAudio } = await import('../src/lib/audio.ts');
+const { loadPanelData } = await import('../src/lib/panel/data.ts');
+const { sendPanelReply, takePanelConversation } = await import('../src/lib/panel/inbox.ts');
+const { closeHumanChatIfIdle } = await import('../src/lib/human-chat.ts');
+const { createWebBookingToken, readWebBookingToken } = await import('../src/lib/web-booking-token.ts');
 const patient = '525500000002';
 
 function webhook(messages, sign = true, displayPhone = '525500000099', statuses = []) {
@@ -1792,4 +1812,213 @@ test('downloads the Meta attachment and forwards the OGG bytes to transcription'
   } finally {
     globalThis.fetch = previousFetch;
   }
+});
+
+test('the panel shows only clinic-day appointments and matches reminders to their current occurrence', async t => {
+  const date = '2099-11-20';
+  const [start, end] = clinicDayRange(date);
+  const firstAppointment = '2099-11-20T08:00:00-06:00';
+  const secondAppointment = '2099-11-20T09:00:00-06:00';
+  const firstRequest = randomUUID();
+  const secondRequest = randomUUID();
+  upcomingAppointments = [
+    { eventId: 'previous-day', summary: 'Cita: anterior', start: '2099-11-19T23:50:00-06:00', end: start },
+    { eventId: 'meeting', summary: 'Reunión contable', start: firstAppointment, end: secondAppointment },
+    { eventId: 'current', summary: '[URGENTE] Cita: Paciente de prueba', start: firstAppointment, end: secondAppointment,
+      patientPhone: '525500000020', attendanceConfirmed: true, visitStatus: 'arrived' },
+    { eventId: 'moved', summary: 'Cita: Paciente reagendado', start: secondAppointment, end },
+    { eventId: 'next-day', summary: 'Cita: cita futura', start: end, end: '2099-11-21T00:45:00-06:00' },
+  ];
+  t.after(() => { upcomingAppointments = []; });
+
+  const fixtures = {
+    bot_settings: { data: { clinic_name: 'Clínica de prueba', bot_name: 'Benson' } },
+    appointment_notices: { data: [
+      { event_id: 'current', scheduled_start: '2099-11-20T14:00:00Z', state: 'delivered' },
+      { event_id: 'moved', scheduled_start: '2099-11-20T16:00:00Z', state: 'accepted' },
+    ] },
+    appointment_waitlist: { count: 2, data: [
+      { id: firstRequest, original_start: firstAppointment, requested_at: start, patients: { full_name: 'Primera persona' } },
+      { id: secondRequest, original_start: secondAppointment, requested_at: start, patients: null },
+    ] },
+    waitlist_openings: { data: [{ candidate_id: firstRequest }] },
+    clinic_tasks: { count: 13, data: [{ id: 15, description: 'Revisar inventario', reminder_at: secondAppointment, reminder_state: 'scheduled' }] },
+  };
+  const queries = {};
+  t.mock.method(globalThis.testDatabase, 'from', table => {
+    const steps = queries[table] = [];
+    const builder = { throwOnError: async () => fixtures[table] };
+    for (const method of ['select', 'eq', 'gte', 'gt', 'lt', 'order', 'range', 'in', 'maybeSingle']) {
+      builder[method] = (...args) => { steps.push([method, ...args]); return builder; };
+    }
+    return builder;
+  });
+
+  const result = await loadPanelData(date, { tasksPage: 2 });
+  assert.deepEqual(result.appointments.data, [
+    { id: 'current', patientName: 'Paciente de prueba', startAt: firstAppointment, endAt: secondAppointment, status: 'arrived', service: null },
+    { id: 'moved', patientName: 'Paciente reagendado', startAt: secondAppointment, endAt: end, status: 'scheduled', service: null },
+  ]);
+  assert.deepEqual(result.reminders, { data: { current: 'delivered' }, error: false });
+  assert.deepEqual(queries.appointment_notices.slice(1), [
+    ['eq', 'kind', 'reminder'], ['gte', 'scheduled_start', start], ['lt', 'scheduled_start', end],
+  ]);
+  assert.deepEqual(result.waitlist.data.items.map(({ patientName, status }) => [patientName, status]), [
+    ['Primera persona', 'offered'], ['Paciente', 'waiting'],
+  ]);
+  assert.deepEqual(queries.waitlist_openings[1], ['in', 'candidate_id', [firstRequest, secondRequest]]);
+  assert.deepEqual(queries.appointment_waitlist.at(-1), ['range', 0, 11]);
+  assert.deepEqual(result.tasks.data, {
+    total: 13, items: [{ id: 15, title: 'Revisar inventario', status: 'pending', reminderAt: secondAppointment, reminderState: 'scheduled' }],
+  });
+  assert.deepEqual(queries.clinic_tasks[1], ['eq', 'is_completed', false]);
+  assert.deepEqual(queries.clinic_tasks.at(-1), ['range', 12, 23]);
+});
+
+test('the panel rejects an invalid date before calling external services', async t => {
+  const from = t.mock.method(globalThis.testDatabase, 'from');
+  await assert.rejects(loadPanelData('2026-02-30'), /Fecha u hora inválida/);
+  assert.equal(from.mock.callCount(), 0);
+});
+
+test('the web inbox preserves an in-flight reply, rejects duplicates and respects the WhatsApp window', async t => {
+  const phone = '525500009001';
+  const attempt = randomUUID();
+  lastInbounds.set(phone, new Date().toISOString());
+  t.after(() => { lastInbounds.delete(phone); humanSessions.delete(phone); });
+  assert.equal(await takePanelConversation(phone), 'tomada');
+  const session = humanSessions.get(phone);
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const provider = t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    assert.equal(JSON.parse(options.body).to, phone);
+    entered.resolve();
+    await release.promise;
+    return Response.json({ messages: [{ id: 'mock-panel-accepted' }] });
+  });
+
+  const reply = sendPanelReply(phone, session, attempt, 'Respuesta de prueba');
+  try {
+    await entered.promise;
+    assert.equal(await closeHumanChatIfIdle({ phone, human_session_id: session }), 'ocupada');
+  } finally {
+    release.resolve();
+  }
+  assert.equal(await reply, 'aceptada');
+  assert.equal(await sendPanelReply(phone, session, attempt, 'Respuesta de prueba'), 'duplicada');
+  assert.equal(provider.mock.callCount(), 1);
+  assert.equal(saved.filter(row => row.id === attempt && row.role === 'doctor').length, 1);
+
+  lastInbounds.set(phone, new Date(Date.now() - 86_401_000).toISOString());
+  assert.equal(await sendPanelReply(phone, session, randomUUID(), 'No se debe enviar'), 'ventana');
+  assert.equal(await closeHumanChatIfIdle({ phone, human_session_id: session }), 'cerrada');
+  assert.equal(await sendPanelReply(phone, session, randomUUID(), 'El control volvió al bot'), 'cambio');
+  assert.equal(provider.mock.callCount(), 1);
+});
+
+test('a handoff remains in the web inbox when the reception WhatsApp alert fails', async t => {
+  const phone = '525500009002';
+  const originalKey = process.env.SUPABASE_PUBLISHABLE_KEY;
+  process.env.SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_test';
+  clinicMode = 'complete';
+  t.after(() => {
+    if (originalKey === undefined) delete process.env.SUPABASE_PUBLISHABLE_KEY;
+    else process.env.SUPABASE_PUBLISHABLE_KEY = originalKey;
+    humanSessions.delete(phone);
+    clinicMode = 'bot';
+  });
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const message = JSON.parse(options.body);
+    if (message.to === process.env.ADMIN_PHONE_NUMBER) {
+      return Response.json({ error: { code: 131000 } }, { status: 503 });
+    }
+    assert.equal(message.to, phone);
+    return Response.json({ messages: [{ id: 'mock-handoff-confirmation' }] });
+  });
+
+  const response = await webhook([{
+    id: randomUUID(), from: phone, type: 'text', text: { body: 'Hablar con recepción' },
+  }]);
+  assert.equal(response.status, 200);
+  assert.ok(humanSessions.has(phone));
+  assert.ok(saved.some(row => row.patient_phone === phone && row.role === 'user' && row.content === 'Hablar con recepción'));
+
+  clinicMode = 'bot_page';
+  const continuation = await webhook([textMessage('handoff-panel-disabled', '¿Siguen ahí?', phone)]);
+  assert.equal(continuation.status, 200);
+  assert.equal(humanSessions.has(phone), false);
+});
+
+test('a web booking opens the normal WhatsApp confirmation and saves the selected slot only once', async () => {
+  const previousSecret = process.env.CLINIC_WEB_BOOKING_SECRET;
+  process.env.CLINIC_WEB_BOOKING_SECRET = 'demo-secret-used-only-by-the-tests-123';
+  clinicMode = 'bot_page';
+  const phone = '525500009083';
+  const start = calendarSlots[0].start;
+  const before = createdAppointments.length;
+  patientNames.set(phone, 'Julia Demo');
+  try {
+    const token = createWebBookingToken(start, 1);
+    const request = readWebBookingToken(token);
+    assert.equal(request.start, start);
+    assert.equal(readWebBookingToken(token, request.expiresAt), null);
+    const altered = (token[0] === 'A' ? 'B' : 'A') + token.slice(1);
+    assert.equal(readWebBookingToken(altered), null);
+    await webhook([textMessage('web-bad-token', `Reservar web ${altered}`, phone)]);
+    assert.match(metaRequests.at(-1).text.body, /enlace de reserva venció/);
+
+    await webhook([textMessage('web-open', `Reservar web ${token}`, phone)]);
+    assert.match(metaRequests.at(-1).interactive.body.text, /Julia Demo/);
+    await webhook([answerButton('web-keep-name', lastButtons()[0], phone)]);
+    assert.match(metaRequests.at(-1).interactive.body.text, /Confirma los datos de la cita/);
+    assert.equal(createdAppointments.length, before);
+    const button = lastButtons()[0];
+    await Promise.all([webhook([answerButton('web-confirm', button, phone)]), webhook([answerButton('web-duplicate', button, phone)])]);
+    assert.equal(createdAppointments.length, before + 1);
+    assert.equal(createdAppointments.at(-1).actionId, request.id);
+    assert.equal(createdAppointments.at(-1).startTime, start);
+    assert.equal(createdAppointments.at(-1).patientPhone, phone);
+    await webhook([textMessage('web-repeat-link', `Reservar web ${token}`, phone)]);
+    assert.match(metaRequests.at(-1).text.body, /ya se confirmó/);
+    assert.equal(createdAppointments.length, before + 1);
+  } finally {
+    if (previousSecret === undefined) delete process.env.CLINIC_WEB_BOOKING_SECRET;
+    else process.env.CLINIC_WEB_BOOKING_SECRET = previousSecret;
+    patientNames.delete(phone);
+    bookingDrafts.delete(phone);
+    clinicMode = 'bot';
+  }
+});
+
+test('disabling the public page rejects saved web links and unconfirmed web drafts without disabling the bot', async t => {
+  const previousSecret = process.env.CLINIC_WEB_BOOKING_SECRET;
+  process.env.CLINIC_WEB_BOOKING_SECRET = 'demo-secret-used-only-by-the-tests-123';
+  const phone = '525500009084';
+  patientNames.set(phone, 'Julia Demo');
+  t.after(() => {
+    if (previousSecret === undefined) delete process.env.CLINIC_WEB_BOOKING_SECRET;
+    else process.env.CLINIC_WEB_BOOKING_SECRET = previousSecret;
+    patientNames.delete(phone);
+    bookingDrafts.delete(phone);
+    clinicMode = 'bot';
+  });
+
+  const before = createdAppointments.length;
+  const token = createWebBookingToken(calendarSlots[0].start, 1);
+  await webhook([textMessage('web-disabled-link', `Reservar web ${token}`, phone)]);
+  assert.match(metaRequests.at(-1).text.body, /La reserva por la página no está disponible/);
+  assert.equal(bookingDrafts.has(phone), false);
+
+  clinicMode = 'bot_page';
+  await webhook([textMessage('web-temporarily-enabled', `Reservar web ${token}`, phone)]);
+  await webhook([answerButton('web-draft-keep-name', lastButtons()[0], phone)]);
+  const confirmation = lastButtons()[0];
+
+  clinicMode = null;
+  await webhook([answerButton('web-draft-disabled', confirmation, phone)]);
+  assert.match(metaRequests.at(-1).text.body, /La reserva por la página no está disponible/);
+  assert.equal(createdAppointments.length, before);
+
+  await webhook([textMessage('web-disabled-bot-schedule', 'Agendar cita', phone)]);
+  assert.match(metaRequests.at(-1).interactive.body.text, /Horarios disponibles/);
 });

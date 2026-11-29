@@ -3,6 +3,7 @@ import { supabaseAdmin as db } from '@/lib/supabase';
 import { formatPrice, formatTreatmentDetail, normalized, showList, type TreatmentCard } from '@/lib/menus';
 import { sendWhatsAppInteractiveButtons, sendWhatsAppText, type WhatsAppListSection } from '@/lib/whatsapp';
 import { parseTreatmentDuration } from '@/lib/treatment-duration';
+import { parseTreatmentPrice } from '@/lib/treatment-values';
 
 type Treatment = TreatmentCard & { id: number; is_active: boolean; duration_minutes: number };
 type Field = 'description' | 'price' | 'name' | 'is_active' | 'duration_minutes';
@@ -90,11 +91,7 @@ async function beginEdit(phone: string, treatment: Treatment, field: Field) {
 function parseValue(field: Field, input: string): string | number | null {
   const value = input.trim();
   if (field === 'duration_minutes') return parseTreatmentDuration(value);
-  if (field === 'price') {
-    if (!/^\$?\s*(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?$/.test(value)) return null;
-    const price = Number(value.replace(/[$,\s]/g, ''));
-    return Number.isSafeInteger(Math.round(price * 100)) ? price : null;
-  }
+  if (field === 'price') return parseTreatmentPrice(value);
   if (field === 'description' && normalized(value) === 'borrar descripcion') return '';
   return value && value.length <= (field === 'description' ? 600 : 250) ? value : null;
 }

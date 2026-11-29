@@ -4,6 +4,7 @@ import { bookWithLock } from '@/lib/appointment-actions';
 import { dispatchAdminBookingNotice, queueAdminBookingNotice } from '@/lib/admin-booking-notices';
 import { withCalendarLock } from '@/lib/calendar-lock';
 import { appointmentMatchesSlot, findCalendarBooking, getAvailableSlots, getCalendarAppointment, getUpcomingSlots, moveCalendarAppointment, type CalendarEventData } from '@/lib/calendar';
+import { getClinicModules } from '@/lib/clinic-module-access';
 import { CLINIC_TIMEZONE, clinicDate, clinicInstant, formatAppointment, nextDate } from '@/lib/clinic-time';
 import { formatVisitLocation } from '@/lib/clinic-visit';
 import { DEFAULT_APPOINTMENT_MINUTES, getSchedulableTreatment, matchSchedulableTreatment } from '@/lib/treatment-duration';
@@ -24,6 +25,7 @@ type Details = {
   treatmentId?: number;
   durationMinutes?: number;
   reselectOnly?: boolean;
+  source?: 'web';
 };
 type Stage = 'search' | 'options' | 'name' | 'contact' | 'reason' | 'confirm' | 'processing' | 'confirmed';
 type Draft = { actor_phone: string; id: string; revision: string; stage: Stage; details: Details; expires_at: string };
@@ -34,6 +36,7 @@ const expiry = (minutes = 15) => new Date(Date.now() + minutes * 60_000).toISOSt
 const current = (draft: Draft) => Date.parse(draft.expires_at) > Date.now();
 const buttonId = (draft: Draft, action: string) => `booking_${draft.revision}_${action}`;
 const stale = (phone: string) => sendWhatsAppText(phone, 'Esa opción ya cambió o venció. Usa el mensaje más reciente o elige «Agendar cita».');
+const webBookingUnavailable = 'La reserva por la página no está disponible. Escribe «Agendar cita» para consultar horarios por WhatsApp.';
 
 async function readDraft(phone: string): Promise<Draft | null> {
   const { data } = await drafts().select('*').eq('actor_phone', phone).maybeSingle().throwOnError();
@@ -165,6 +168,40 @@ export async function startBooking(phone: string, isAdmin: boolean, patientName?
   }, request);
 }
 
+export async function startWebBooking(phone: string, patientName: string | null, request: {
+  id: string; start: string; treatmentId: number | null;
+}) {
+  if (!(await getClinicModules()).publicPage) return sendWhatsAppText(phone, webBookingUnavailable);
+  const previous = await readDraft(phone);
+  if (previous?.stage === 'processing') return checkProcessing(previous);
+  if (previous?.id === request.id && previous.stage === 'confirmed') {
+    return sendWhatsAppText(phone, 'Esta cita ya se confirmó. Consulta el horario vigente en «Mis citas».');
+  }
+
+  const existing = await findCalendarBooking(request.id);
+  if (existing) {
+    return sendWhatsAppText(phone, existing.patientPhone === phone ? 'Esta cita ya se confirmó. Consulta el horario vigente en «Mis citas».'
+      : 'Este enlace ya se utilizó. Elige un horario en la página de la clínica.');
+  }
+
+  const treatment = request.treatmentId === null ? null : await getSchedulableTreatment(request.treatmentId);
+  if (request.treatmentId !== null && !treatment) {
+    return sendWhatsAppText(phone, 'Ese servicio cambió. Abre la página de la clínica y elige otro.');
+  }
+  const duration = treatment?.duration_minutes ?? DEFAULT_APPOINTMENT_MINUTES;
+  const availability = await getAvailableSlots(clinicDate(new Date(request.start)), duration * 60_000);
+  const selected = availability.slots.find(slot => slot.start === request.start);
+  if (!selected) return sendWhatsAppText(phone, 'Ese horario ya no está disponible. Consulta otro en la página o escribe «Agendar cita».');
+
+  const details: Details = {
+    selected, patientPhone: phone, patientName: fullName(patientName || '') || undefined,
+    reason: treatment?.name || 'Consulta de valoración', treatmentId: treatment?.id, durationMinutes: duration,
+    source: 'web',
+  };
+  const draft = previous ? await replaceDraft(previous, 'name', details, request.id) : await insertDraft(phone, details, 'name', request.id);
+  return draft ? askName(draft) : stale(phone);
+}
+
 export async function startReschedule(phone: string, original: CalendarEventData, request?: string, isAdmin = false) {
   const duration = Date.parse(original.end) - Date.parse(original.start);
   if (!original.patientPhone || (!isAdmin && original.patientPhone !== phone) || !Number.isFinite(duration) || duration <= 0) {
@@ -189,8 +226,8 @@ async function openDraft(phone: string, details: Details, request?: string) {
   await offer(draft, preference);
 }
 
-async function insertDraft(phone: string, details: Details) {
-  const row: Draft = { actor_phone: phone, id: randomUUID(), revision: randomUUID(), stage: 'search', details, expires_at: expiry() };
+async function insertDraft(phone: string, details: Details, stage: Stage = 'search', id: string = randomUUID()) {
+  const row: Draft = { actor_phone: phone, id, revision: randomUUID(), stage, details, expires_at: expiry() };
   const { error } = await drafts().insert(row);
   if (error?.code === '23505') return null;
   if (error) throw error;
@@ -291,6 +328,9 @@ async function checkProcessing(draft: Draft) {
     return finishUnchanged(draft, 'La cita cambió en la agenda. Consulta su estado en «Mis citas».');
   }
   if (!original && event) return sendWhatsAppText(phone, 'Revisa «Mis citas» o consulta con recepción antes de reservar otra.');
+  if (draft.details.source === 'web' && !(await getClinicModules()).publicPage) {
+    return finishUnchanged(draft, webBookingUnavailable);
+  }
   const updated = await replaceDraft(draft, 'confirm', draft.details);
   if (updated) await showConfirmation(updated);
 }
@@ -337,6 +377,10 @@ export async function handleBooking(phone: string, option: string | undefined, c
   }
   if (draft.stage === 'processing') {
     await checkProcessing(draft);
+    return true;
+  }
+  if (draft.details.source === 'web' && !(await getClinicModules()).publicPage) {
+    await finishUnchanged(draft, webBookingUnavailable);
     return true;
   }
   const reference = draft.details.selected || draft.details.options?.[0];

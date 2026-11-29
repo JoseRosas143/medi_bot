@@ -1,0 +1,75 @@
+.benson-operator .operator-main { width: 100%; max-width: 1160px; }
+.benson-operator .operator-clinics h2 { margin: 0 12px 3px; color: var(--muted); font-size: 14px; }
+.benson-operator .operator-clinics a { overflow-wrap: anywhere; }
+.benson-operator .operator-profile { overflow-wrap: anywhere; }
+.benson-operator .operator-content { display: grid; gap: 16px; }
+.benson-operator .operator-current-mode, .benson-operator .operator-mode-form { padding: clamp(16px, 3.4vw, 26px); }
+.benson-operator .operator-current-mode .panel-card-header p { margin: 0 0 5px; }
+.benson-operator .operator-date { color: var(--muted); font-size: 13px; text-align: right; }
+.benson-operator .operator-date time { display: block; }
+
+.benson-operator .operator-module-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+  list-style: none;
+  padding: 0;
+  margin-top: 18px;
+}
+
+.benson-operator .operator-module-list li {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  align-items: center;
+  gap: 2px 9px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+
+.benson-operator .operator-module-list li span { overflow-wrap: anywhere; }
+.benson-operator .operator-module-list strong { grid-column: 2; color: #176345; font-size: 13px; }
+.benson-operator .operator-module-list strong[data-inactive="true"] { color: var(--muted); }
+.benson-operator .operator-notice-success { color: #164e36; background: #e8f4ec; }
+.benson-operator .operator-mode-form fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
+.benson-operator .operator-mode-form legend { padding: 0; margin-bottom: 14px; font-size: 22px; font-weight: 720; letter-spacing: -.033em; }
+.benson-operator .operator-mode-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+
+.benson-operator .operator-mode-option {
+  min-width: 0;
+  min-height: 88px;
+  display: flex;
+  align-items: start;
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  cursor: pointer;
+}
+
+.benson-operator .operator-mode-option:hover { border-color: #7f90c4; }
+.benson-operator .operator-mode-option:has(input:checked) { border-color: var(--accent); background: #f4f6ff; }
+.benson-operator .operator-mode-option input { flex: none; margin: 4px 0 0; accent-color: var(--accent); }
+.benson-operator .operator-mode-option small { display: block; margin-top: 3px; color: var(--muted); overflow-wrap: anywhere; }
+
+.benson-operator .operator-save { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 16px; }
+.benson-operator .operator-save p { color: var(--muted); font-size: 14px; }
+.benson-operator .operator-save button { flex: none; }
+
+@media (max-width: 840px) {
+  .benson-operator .operator-sidebar { grid-template-columns: minmax(0, 1fr) auto; }
+  .benson-operator .operator-clinics { grid-column: 1 / -1; grid-row: 2; display: flex; flex-wrap: wrap; align-items: center; padding: 0 0 10px; }
+  .benson-operator .operator-clinics h2 { flex-basis: 100%; margin: 0 0 3px; }
+  .benson-operator .operator-clinics a { min-width: 0; }
+  .benson-operator .operator-profile { grid-column: 2; grid-row: 1; align-self: center; margin: 0; padding: 0; border: 0; }
+  .benson-operator .operator-profile .panel-profile { display: none; }
+}
+
+@media (max-width: 620px) {
+  .benson-operator .operator-mode-options, .benson-operator .operator-module-list { grid-template-columns: 1fr; }
+  .benson-operator .operator-mode-option { min-height: 56px; }
+  .benson-operator .operator-save { align-items: stretch; flex-direction: column; }
+  .benson-operator .operator-module-list li { grid-template-columns: 22px minmax(0, 1fr) auto; }
+  .benson-operator .operator-module-list strong { grid-column: auto; }
+}
